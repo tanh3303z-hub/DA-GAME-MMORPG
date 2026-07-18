@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mini RPG — bản demo</title>
+<style>
+  :root {
+    --bg:      #0b0f14;
+    --panel:   #141c26;
+    --line:    #24313f;
+    --text:    #e2e8f0;
+    --muted:   #64748b;
+    --accent:  #5eead4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 20px;
+  }
+  header { text-align: center; }
+  h1 { font-size: 15px; font-weight: 500; letter-spacing: 0.08em; color: var(--accent); }
+  header p { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  #game {
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+    line-height: 0;
+  }
+  footer { font-size: 12px; color: var(--muted); text-align: center; }
+  kbd {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    padding: 1px 5px;
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+  }
+  #error {
+    display: none;
+    background: var(--panel);
+    border: 1px solid #7f1d1d;
+    border-radius: 4px;
+    padding: 16px 20px;
+    font-size: 13px;
+    line-height: 1.6;
+    max-width: 480px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>MINI RPG</h1>
+  <p>đánh quái · nhặt vàng · mua đồ · sống sót</p>
+</header>
+
+<div id="error">
+  Không tải được Phaser từ CDN. Kiểm tra kết nối mạng rồi tải lại trang.
+</div>
+
+<div id="game"></div>
+
+<footer>
+  <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> di chuyển ·
+  <kbd>Space</kbd> tấn công ·
+  <kbd>E</kbd> mở shop (đứng cạnh ô xanh)
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+<script>
+/* ==========================================================================
+   MINI RPG — toàn bộ game nằm trong file này.
+   Đọc từ trên xuống, mỗi khối là một khái niệm.
+   ========================================================================== */
+
+if (typeof Phaser === 'undefined') {
+  document.getElementById('error').style.display = 'block';
+} else {
+
+/* --------------------------------------------------------------------------
+   1. HẰNG SỐ — chỉnh mấy con số này là game đổi hoàn toàn.
+   Đây chính là "game balance" mà tớ nói hôm trước. Cứ nghịch thoải mái.
+   -------------------------------------------------------------------------- */
+const GAME_W = 960;
+const GAME_H = 600;
+
+const PLAYER_SPEED   = 210;   // tốc độ chạy
+const ATTACK_RANGE   = 70;    // bán kính chém
+const ATTACK_COOLDOWN = 380;  // ms giữa 2 nhát chém
+const HIT_COOLDOWN   = 700;   // ms bất tử sau khi bị quái chạm
+
+const COLOR = {
+  arena:   0x141c26,
+  grid:    0x1c2836,
+  player:  0x5eead4,
+  monster: 0xf87171,
+  coin:    0xfbbf24,
+  shop:    0x818cf8,
+  text:    '#e2e8f0',
+  muted:   '#64748b',
+};
+
+/* --------------------------------------------------------------------------
+   2. TRẠNG THÁI GAME (game state)
+   Đây là "sổ cái" của người chơi. Hôm trước tớ có nói: hiện tại nó nằm
+   trong RAM của trình duyệt, nên F5 là mất sạch. Đó là chủ ý — bước sau
+   mới đẩy nó lên server.
+   -------------------------------------------------------------------------- */
+const state = {
+  hp: 100,
+  maxHp: 100,
+  gold: 0,
+  damage: 10,
+  wave: 1,
+  reset() {
+    this.hp = 100; this.maxHp = 100; this.gold = 0; this.damage = 10; this.wave = 1;
+  }
+};
+
+/* --------------------------------------------------------------------------
+   3. HÀNG HOÁ TRONG SHOP
+   Thêm món mới = thêm một object vào mảng này. Không phải sửa gì khác.
+   -------------------------------------------------------------------------- */
+const SHOP_ITEMS = [
+  {
+    name: 'Kiếm sắc hơn',
+    desc: '+5 sát thương mỗi nhát',
+    cost: 30,
+    apply() { state.damage += 5; }
+  },
+  {
+    name: 'Thuốc hồi máu',
+    desc: '+40 HP ngay lập tức',
+    cost: 20,
+    apply() { state.hp = Math.min(state.maxHp, state.hp + 40); }
+  },
+  {
+    name: 'Giáp da',
+    desc: '+25 HP tối đa (và hồi luôn 25)',
+    cost: 50,
+    apply() { state.maxHp += 25; state.hp += 25; }
+  },
+];
+
+/* ==========================================================================
+   4. SCENE CHÍNH — nơi diễn ra mọi thứ
+   Scene là "màn" trong Phaser. Một game có nhiều scene: menu, chơi, shop...
+   Mỗi scene có 3 hàm quan trọng:
+     preload() — nạp tài nguyên, chạy 1 lần
+     create()  — dựng màn, chạy 1 lần
+     update()  — GAME LOOP, chạy ~60 lần mỗi giây
+   ========================================================================== */
+class GameScene extends Phaser.Scene {
+  constructor() { super('GameScene'); }
+
+  /* Bình thường đây là chỗ nạp file .png. Ở đây tớ VẼ hình bằng code luôn
+     để file này không phụ thuộc ảnh bên ngoài — copy đi đâu cũng chạy. */
+  preload() {
+    const g = this.make.graphics({ add: false });
+
+    g.fillStyle(COLOR.player); g.fillRect(0, 0, 26, 26);
+    g.generateTexture('player', 26, 26); g.clear();
+
+    g.fillStyle(COLOR.monster); g.fillRect(0, 0, 22, 22);
+    g.generateTexture('monster', 22, 22); g.clear();
+
+    g.fillStyle(COLOR.coin); g.fillCircle(6, 6, 6);
+    g.generateTexture('coin', 12, 12); g.clear();
+
+    g.fillStyle(COLOR.shop); g.fillRect(0, 0, 56, 56);
+    g.generateTexture('shop', 56, 56); g.destroy();
+  }
+
+  create() {
+    /* --- nền + lưới cho đỡ chóng mặt khi di chuyển --- */
+    this.add.rectangle(GAME_W / 2, GAME_H / 2, GAME_W, GAME_H, COLOR.arena);
+    const grid = this.add.graphics();
+    grid.lineStyle(1, COLOR.grid, 1);
+    for (let x = 0; x <= GAME_W; x += 48) grid.lineBetween(x, 0, x, GAME_H);
+    for (let y = 0; y <= GAME_H; y += 48) grid.lineBetween(0, y, GAME_W, y);
+
+    /* --- cửa hàng: một ô cố định trên map --- */
+    this.shopZone = this.add.image(84, 84, 'shop');
+    this.add.text(84, 84, 'SHOP', {
+      fontFamily: 'monospace', fontSize: '13px', color: '#0b0f14'
+    }).setOrigin(0.5);
+
+    /* --- người chơi --- */
+    this.player = this.physics.add.sprite(GAME_W / 2, GAME_H / 2, 'player');
+    this.player.setCollideWorldBounds(true);
+
+    /* --- group: cái túi chứa nhiều đối tượng cùng loại --- */
+    this.monsters = this.physics.add.group();
+    this.coins    = this.physics.add.group();
+
+    /* --- overlap: "khi A chạm B thì gọi hàm C" --- */
+    this.physics.add.overlap(this.player, this.coins,    this.pickCoin, null, this);
+    this.physics.add.overlap(this.player, this.monsters, this.takeHit,  null, this);
+
+    /* --- bàn phím --- */
+    this.keys = this.input.keyboard.addKeys('W,A,S,D,E,SPACE');
+
+    /* --- HUD (mấy dòng chữ góc màn hình) --- */
+    const hud = { fontFamily: 'monospace', fontSize: '14px', color: COLOR.text };
+    this.hpBarBg = this.add.rectangle(GAME_W - 24, 24, 180, 12, 0x000000, 0.5).setOrigin(1, 0);
+    this.hpBar   = this.add.rectangle(GAME_W - 202, 24, 176, 8, 0xf87171).setOrigin(0, 0);
+    this.hpText  = this.add.text(GAME_W - 24, 42, '', hud).setOrigin(1, 0);
+    this.goldText = this.add.text(GAME_W - 24, 62, '', hud).setOrigin(1, 0);
+    this.dmgText  = this.add.text(GAME_W - 24, 82, '', hud).setOrigin(1, 0);
+    this.waveText = this.add.text(GAME_W / 2, 20, '', {
+      fontFamily: 'monospace', fontSize: '16px', color: COLOR.text
+    }).setOrigin(0.5, 0);
+
+    this.shopHint = this.add.text(84, 130, 'Nhấn E', {
+      fontFamily: 'monospace', fontSize: '13px', color: '#818cf8'
+    }).setOrigin(0.5).setVisible(false);
+
+    /* --- bộ đếm thời gian cho cooldown --- */
+    this.lastAttack = 0;
+    this.lastHit = 0;
+    this.waveClearing = false;
+
+    this.spawnWave();
+    this.refreshHUD();
+  }
+
+  /* ---------- GAME LOOP: chạy 60 lần/giây ---------- */
+  update() {
+    if (state.hp <= 0) return;
+
+    // (a) di chuyển: đọc phím -> đặt vận tốc
+    let vx = 0, vy = 0;
+    if (this.keys.A.isDown) vx -= PLAYER_SPEED;
+    if (this.keys.D.isDown) vx += PLAYER_SPEED;
+    if (this.keys.W.isDown) vy -= PLAYER_SPEED;
+    if (this.keys.S.isDown) vy += PLAYER_SPEED;
+    this.player.setVelocity(vx, vy);
+
+    // (b) AI quái: đơn giản nhất đời — luôn lao thẳng vào người chơi
+    this.monsters.getChildren().forEach(m => {
+      this.physics.moveToObject(m, this.player, m.getData('speed'));
+    });
+
+    // (c) tấn công
+    if (this.keys.SPACE.isDown) this.attack();
+
+    // (d) shop
+    const near = Phaser.Math.Distance.Between(
+      this.player.x, this.player.y, this.shopZone.x, this.shopZone.y
+    ) < 68;
+    this.shopHint.setVisible(near);
+    if (near && Phaser.Input.Keyboard.JustDown(this.keys.E)) {
+      this.scene.pause();
+      this.scene.launch('ShopScene');
+    }
+
+    // (e) hết quái -> nghỉ 1.5s -> wave mới
+    if (this.monsters.countActive() === 0 && !this.waveClearing) {
+      this.waveClearing = true;
+      this.time.delayedCall(1500, () => {
+        state.wave++;
+        this.spawnWave();
+        this.waveClearing = false;
+      });
+    }
+
+    this.refreshHUD();
+  }
+
+  /* ---------- ĐẺ QUÁI ---------- */
+  spawnWave() {
+    const count = 2 + state.wave;              // wave càng cao càng đông
+    const hp    = 18 + state.wave * 7;         // và càng trâu
+    const speed = 42 + state.wave * 3;         // và càng nhanh
+
+    for (let i = 0; i < count; i++) {
+      let x, y;
+      do {                                      // không đẻ ngay mặt người chơi
+        x = Phaser.Math.Between(50, GAME_W - 50);
+        y = Phaser.Math.Between(50, GAME_H - 50);
+      } while (Phaser.Math.Distance.Between(x, y, this.player.x, this.player.y) < 220);
+
+      const m = this.monsters.create(x, y, 'monster');
+      m.setData('hp', hp);
+      m.setData('maxHp', hp);
+      m.setData('speed', speed);
+    }
+  }
+
+  /* ---------- CHÉM ---------- */
+  attack() {
+    if (this.time.now - this.lastAttack < ATTACK_COOLDOWN) return;
+    this.lastAttack = this.time.now;
+
+    // hiệu ứng: vòng tròn loé lên rồi tan
+    const fx = this.add.circle(this.player.x, this.player.y, ATTACK_RANGE, 0x5eead4, 0.18);
+    this.tweens.add({ targets: fx, alpha: 0, duration: 200, onComplete: () => fx.destroy() });
+
+    // [...] để copy mảng — vì destroy() trong lúc lặp sẽ làm hỏng vòng lặp
+    [...this.monsters.getChildren()].forEach(m => {
+      const d = Phaser.Math.Distance.Between(this.player.x, this.player.y, m.x, m.y);
+      if (d <= ATTACK_RANGE) this.hurtMonster(m);
+    });
+  }
+
+  hurtMonster(m) {
+    const hp = m.getData('hp') - state.damage;
+    m.setData('hp', hp);
+
+    // knockback nhẹ cho đã tay
+    const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, m.x, m.y);
+    m.setVelocity(Math.cos(angle) * 220, Math.sin(angle) * 220);
+    this.tweens.add({ targets: m, alpha: 0.25, duration: 60, yoyo: true });
+
+    if (hp <= 0) {
+      this.dropCoin(m.x, m.y);
+      m.destroy();
+    }
+  }
+
+  dropCoin(x, y) {
+    const c = this.coins.create(x, y, 'coin');
+    c.setData('value', Phaser.Math.Between(4, 9) + state.wave);
+    this.tweens.add({ targets: c, scale: 1.25, duration: 500, yoyo: true, repeat: -1 });
+  }
+
+  pickCoin(player, coin) {
+    state.gold += coin.getData('value');
+    coin.destroy();
+  }
+
+  takeHit(player, monster) {
+    if (this.time.now - this.lastHit < HIT_COOLDOWN) return;
+    this.lastHit = this.time.now;
+
+    state.hp -= 6 + state.wave;
+    this.cameras.main.shake(120, 0.006);
+    this.tweens.add({ targets: this.player, alpha: 0.3, duration: 80, yoyo: true, repeat: 2 });
+
+    if (state.hp <= 0) { state.hp = 0; this.gameOver(); }
+  }
+
+  refreshHUD() {
+    this.hpBar.width = 176 * Math.max(0, state.hp / state.maxHp);
+    this.hpText.setText(`HP  ${Math.max(0, Math.ceil(state.hp))} / ${state.maxHp}`);
+    this.goldText.setText(`VÀNG  ${state.gold}`);
+    this.dmgText.setText(`DMG  ${state.damage}`);
+    this.waveText.setText(`— WAVE ${state.wave} —  còn ${this.monsters.countActive()} quái`);
+  }
+
+  gameOver() {
+    this.physics.pause();
+    this.player.setTint(0x475569);
+
+    this.add.rectangle(GAME_W / 2, GAME_H / 2, GAME_W, GAME_H, 0x000000, 0.75);
+    this.add.text(GAME_W / 2, GAME_H / 2 - 30, 'GAME OVER', {
+      fontFamily: 'monospace', fontSize: '38px', color: '#f87171'
+    }).setOrigin(0.5);
+    this.add.text(GAME_W / 2, GAME_H / 2 + 20,
+      `Sống tới wave ${state.wave} · gom được ${state.gold} vàng`, {
+      fontFamily: 'monospace', fontSize: '15px', color: COLOR.text
+    }).setOrigin(0.5);
+    this.add.text(GAME_W / 2, GAME_H / 2 + 52, 'Nhấn R để chơi lại', {
+      fontFamily: 'monospace', fontSize: '13px', color: COLOR.muted
+    }).setOrigin(0.5);
+
+    this.input.keyboard.once('keydown-R', () => {
+      state.reset();
+      this.scene.restart();
+    });
+  }
+}
+
+/* ==========================================================================
+   5. SCENE SHOP — chạy ĐÈ LÊN GameScene (GameScene bị pause, không bị xoá)
+   ========================================================================== */
+class ShopScene extends Phaser.Scene {
+  constructor() { super('ShopScene'); }
+
+  create() {
+    this.add.rectangle(GAME_W / 2, GAME_H / 2, GAME_W, GAME_H, 0x000000, 0.65);
+    this.add.rectangle(GAME_W / 2, GAME_H / 2, 480, 360, 0x141c26)
+      .setStrokeStyle(1, 0x818cf8);
+
+    this.add.text(GAME_W / 2, GAME_H / 2 - 148, 'CỬA HÀNG', {
+      fontFamily: 'monospace', fontSize: '20px', color: '#818cf8'
+    }).setOrigin(0.5);
+
+    this.goldText = this.add.text(GAME_W / 2, GAME_H / 2 - 120, '', {
+      fontFamily: 'monospace', fontSize: '14px', color: '#fbbf24'
+    }).setOrigin(0.5);
+
+    const NUM_KEYS = ['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE'];
+
+    SHOP_ITEMS.forEach((item, i) => {
+      const y = GAME_H / 2 - 66 + i * 62;
+
+      const row = this.add.rectangle(GAME_W / 2, y, 420, 52, 0x1c2836)
+        .setStrokeStyle(1, 0x24313f)
+        .setInteractive({ useHandCursor: true });
+
+      row.on('pointerover', () => row.setFillStyle(0x24313f));
+      row.on('pointerout',  () => row.setFillStyle(0x1c2836));
+      row.on('pointerdown', () => this.buy(i));
+
+      this.add.text(GAME_W / 2 - 192, y - 11, `${i + 1}.  ${item.name}`, {
+        fontFamily: 'monospace', fontSize: '14px', color: COLOR.text
+      }).setOrigin(0, 0.5);
+
+      this.add.text(GAME_W / 2 - 192, y + 10, item.desc, {
+        fontFamily: 'monospace', fontSize: '11px', color: COLOR.muted
+      }).setOrigin(0, 0.5);
+
+      this.add.text(GAME_W / 2 + 192, y, `${item.cost}g`, {
+        fontFamily: 'monospace', fontSize: '15px', color: '#fbbf24'
+      }).setOrigin(1, 0.5);
+
+      this.input.keyboard.on(`keydown-${NUM_KEYS[i]}`, () => this.buy(i));
+    });
+
+    this.msg = this.add.text(GAME_W / 2, GAME_H / 2 + 118, '', {
+      fontFamily: 'monospace', fontSize: '13px', color: '#5eead4'
+    }).setOrigin(0.5);
+
+    this.add.text(GAME_W / 2, GAME_H / 2 + 148, 'Bấm số hoặc click để mua · ESC để đóng', {
+      fontFamily: 'monospace', fontSize: '11px', color: COLOR.muted
+    }).setOrigin(0.5);
+
+    this.input.keyboard.on('keydown-ESC', () => this.close());
+    this.refresh();
+  }
+
+  buy(i) {
+    const item = SHOP_ITEMS[i];
+    if (state.gold < item.cost) {
+      this.msg.setColor('#f87171');
+      this.msg.setText(`Không đủ vàng — cần thêm ${item.cost - state.gold}g`);
+      return;
+    }
+    state.gold -= item.cost;
+    item.apply();
+    this.msg.setColor('#5eead4');
+    this.msg.setText(`Đã mua ${item.name}`);
+    this.refresh();
+  }
+
+  refresh() {
+    this.goldText.setText(`Bạn có ${state.gold} vàng`);
+  }
+
+  close() {
+    this.scene.stop();
+    this.scene.resume('GameScene');
+  }
+}
+
+/* ==========================================================================
+   6. KHỞI ĐỘNG — dòng này mới thật sự bật game lên
+   ========================================================================== */
+new Phaser.Game({
+  type: Phaser.AUTO,          // tự chọn WebGL, không được thì rơi về Canvas
+  parent: 'game',             // nhét vào <div id="game">
+  backgroundColor: '#141c26',
+  scale: {
+    mode: Phaser.Scale.FIT,           // tự co cho vừa màn hình
+    autoCenter: Phaser.Scale.CENTER_BOTH,
+    width: GAME_W,
+    height: GAME_H,
+  },
+  physics: {
+    default: 'arcade',
+    arcade: { gravity: { y: 0 }, debug: false },  // debug: true -> hiện hitbox
+  },
+  scene: [GameScene, ShopScene],
+});
+
+}
+</script>
+</body>
+</html>
